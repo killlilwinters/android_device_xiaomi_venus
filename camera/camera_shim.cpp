@@ -7,17 +7,26 @@
  * camera.venus: camera HAL module wrapper around Xiaomi's camera.xiaomi.so.
  *
  * Selected with ro.hardware.camera=venus. It loads the unmodified vendor module
- * and forwards every camera_module_t callback to it. The only change is in
- * get_camera_info() for camera 0 (rear main): its static metadata gets the
- * [30, 60] and [60, 60] AE target FPS ranges and a 1/60 s minimum frame
- * duration for PRIVATE 1920x1080 and 3840x2160 streams. The sensor runs those
- * sizes at 60 fps, but the vendor metadata caps them at 30 fps, so Camera2
- * apps could not record 60 fps video.
+ * and forwards every camera_module_t callback to it, with two changes for
+ * camera 0 (rear main):
+ *
+ *  - get_camera_info(): the static metadata gets the [30, 60] and [60, 60] AE
+ *    target FPS ranges and a 1/60 s minimum frame duration for PRIVATE
+ *    1920x1080 and 3840x2160 streams. The sensor runs those sizes at 60 fps,
+ *    but the vendor metadata caps them at 30 fps, so Camera2 apps could not
+ *    record 60 fps video.
+ *  - configure_streams(): for a 3840x2160 (UHD) SDR video encoder stream that
+ *    asked for BT.709 or the BT.2020 SDR default, the HAL returns the legacy
+ *    BT.601-625 dataspace, although its output is pixel-identical to the
+ *    BT.709-tagged 1080p path. The returned dataspace is re-tagged to BT.709
+ *    so that the MP4 'colr' box matches the BT.709 colour info that the
+ *    encoder writes into the bitstream.
  */
 
 #define LOG_TAG "camera.venus"
 
 #include <dlfcn.h>
+#include <errno.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -207,14 +216,198 @@ int shimGetCameraInfo(int cameraId, struct camera_info* info) {
     return ret;
 }
 
+// 4K video dataspace fix (camera 0, device API 3.4 and later).
+constexpr const char* kRetagCameraId = "0";
+constexpr uint32_t kRetagWidth = 3840;
+constexpr uint32_t kRetagHeight = 2160;
+// Requested dataspaces that are re-tagged: Codec2's default for 4K SDR video
+// (BT.2020 primaries, SMPTE 170M transfer, limited range) and explicit BT.709.
+// HDR (PQ/HLG) and explicit BT.601 requests are left alone.
+constexpr uint32_t kRetagRequested[] = {
+        static_cast<uint32_t>(HAL_DATASPACE_BT2020_ITU),
+        static_cast<uint32_t>(HAL_DATASPACE_V0_BT709),
+};
+static_assert(static_cast<uint32_t>(HAL_DATASPACE_BT2020_ITU) == 0x10c60000);
+static_assert(static_cast<uint32_t>(HAL_DATASPACE_V0_BT709) == 0x10c10000);
+static_assert(static_cast<uint32_t>(HAL_DATASPACE_BT601_625) == 0x102);
+
+// Open camera devices whose configure_streams() and close() are wrapped.
+// Camera 0 can only be open once at a time, so a few slots are plenty; a
+// device that finds no free slot works unwrapped.
+constexpr size_t kMaxWrappedDevices = 4;
+
+struct WrappedDevice {
+    camera3_device_t* device;  // null: free slot
+    camera3_device_ops_t* realOps;
+    int (*realClose)(hw_device_t*);
+    camera3_device_ops_t ops;  // *realOps with configure_streams replaced
+};
+
+std::mutex gDeviceLock;
+WrappedDevice gDevices[kMaxWrappedDevices] = {};
+
+// What the framework requested for one stream, taken before the HAL can
+// change it.
+struct StreamRequest {
+    const camera3_stream_t* stream;
+    uint32_t dataSpace;
+    bool retag;  // eligible for the re-tag if the HAL overrides the dataspace
+};
+
+// camera3_stream_t::physical_camera_id is deliberately not read: it is
+// undefined before device API 3.5, and the HIDL 3.2/3.3 configureStreams()
+// paths leave it uninitialized.
+bool isRetagCandidate(const camera3_stream_t& stream) {
+    if (stream.stream_type != CAMERA3_STREAM_OUTPUT ||
+        stream.format != HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED ||
+        (stream.usage & GRALLOC_USAGE_HW_VIDEO_ENCODER) == 0 || stream.width != kRetagWidth ||
+        stream.height != kRetagHeight) {
+        return false;
+    }
+    const uint32_t dataSpace = static_cast<uint32_t>(stream.data_space);
+    for (uint32_t allowed : kRetagRequested) {
+        if (dataSpace == allowed) return true;
+    }
+    return false;
+}
+
+int shimConfigureStreams(const camera3_device_t* device, camera3_stream_configuration_t* config) {
+    camera3_device_ops_t* realOps = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(gDeviceLock);
+        for (const WrappedDevice& wrapped : gDevices) {
+            if (wrapped.device != nullptr && wrapped.device == device) {
+                realOps = wrapped.realOps;
+                break;
+            }
+        }
+    }
+    if (realOps == nullptr) {
+        ALOGE("configure_streams: unknown device %p", static_cast<const void*>(device));
+        return -ENODEV;
+    }
+
+    // Only devices that passed the camera id and device version checks are
+    // wrapped, so just the configuration itself is checked here.
+    std::unique_ptr<StreamRequest[]> requests;
+    uint32_t numStreams = 0;
+    bool anyCandidate = false;
+    if (config != nullptr && config->streams != nullptr && config->num_streams > 0 &&
+        config->operation_mode == CAMERA3_STREAM_CONFIGURATION_NORMAL_MODE) {
+        numStreams = config->num_streams;
+        // nothrow array new returns nullptr on size overflow as well.
+        requests.reset(new (std::nothrow) StreamRequest[numStreams]);
+        if (!requests) {
+            ALOGE("configure_streams: out of memory, dataspace fix skipped");
+        } else {
+            for (uint32_t i = 0; i < numStreams; i++) {
+                const camera3_stream_t* stream = config->streams[i];
+                requests[i] = {stream, 0, false};
+                if (stream == nullptr) continue;
+                requests[i].dataSpace = static_cast<uint32_t>(stream->data_space);
+                requests[i].retag = isRetagCandidate(*stream);
+                anyCandidate = anyCandidate || requests[i].retag;
+            }
+        }
+    }
+
+    const int ret = realOps->configure_streams(device, config);
+    if (ret != 0 || !requests || !anyCandidate || config->streams == nullptr) return ret;
+
+    const uint32_t count = numStreams < config->num_streams ? numStreams : config->num_streams;
+    for (uint32_t i = 0; i < count; i++) {
+        const StreamRequest& request = requests[i];
+        camera3_stream_t* stream = config->streams[i];
+        if (!request.retag || stream == nullptr || stream != request.stream) continue;
+        const uint32_t returned = static_cast<uint32_t>(stream->data_space);
+        if (returned != static_cast<uint32_t>(HAL_DATASPACE_BT601_625) ||
+            returned == request.dataSpace) {
+            continue;
+        }
+        stream->data_space = HAL_DATASPACE_V0_BT709;
+        ALOGI("configure_streams: %ux%u video stream dataspace 0x%x -> 0x%x (requested 0x%x)",
+              stream->width, stream->height, returned,
+              static_cast<uint32_t>(HAL_DATASPACE_V0_BT709), request.dataSpace);
+    }
+    return ret;
+}
+
+int shimClose(hw_device_t* device) {
+    int (*realClose)(hw_device_t*) = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(gDeviceLock);
+        for (WrappedDevice& wrapped : gDevices) {
+            if (wrapped.device == nullptr ||
+                wrapped.device != reinterpret_cast<camera3_device_t*>(device)) {
+                continue;
+            }
+            // Hand the device back to the vendor before it is freed.
+            realClose = wrapped.realClose;
+            wrapped.device->ops = wrapped.realOps;
+            device->close = wrapped.realClose;
+            wrapped = {};
+            break;
+        }
+    }
+    if (realClose == nullptr) {
+        ALOGE("close: unknown device %p", static_cast<void*>(device));
+        return -ENODEV;
+    }
+    // `device` may be freed by this call; it is not touched afterwards.
+    return realClose(device);
+}
+
+void maybeWrapDevice(const char* id, hw_device_t* hwDevice) {
+    if (id == nullptr || strcmp(id, kRetagCameraId) != 0 || hwDevice == nullptr) return;
+    // camera3_device_t layout: device API 3.x. The fix is limited to 3.4 and
+    // later.
+    if (hwDevice->version < CAMERA_DEVICE_API_VERSION_3_4 ||
+        hwDevice->version >= HARDWARE_DEVICE_API_VERSION(4, 0)) {
+        return;
+    }
+    auto* device = reinterpret_cast<camera3_device_t*>(hwDevice);
+    if (device->ops == nullptr || device->ops->configure_streams == nullptr ||
+        hwDevice->close == nullptr) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(gDeviceLock);
+    if (hwDevice->close == shimClose) return;  // already wrapped
+    WrappedDevice* slot = nullptr;
+    for (WrappedDevice& wrapped : gDevices) {
+        if (wrapped.device == device) {
+            // Stale entry for a reused address (the device is not wrapped,
+            // see the close check above): replace it.
+            slot = &wrapped;
+            break;
+        }
+        if (slot == nullptr && wrapped.device == nullptr) slot = &wrapped;
+    }
+    if (slot == nullptr) {
+        ALOGE("open: no free slot, camera %s dataspace fix disabled for this session", id);
+        return;
+    }
+    slot->device = device;
+    slot->realOps = device->ops;
+    slot->realClose = hwDevice->close;
+    slot->ops = *device->ops;
+    slot->ops.configure_streams = shimConfigureStreams;
+    device->ops = &slot->ops;
+    hwDevice->close = shimClose;
+}
+
 // The vendor module expects its own hw_module_t, not this wrapper's.
 int shimOpen(const hw_module_t* /* module */, const char* id, hw_device_t** device) {
-    return gRealModule->common.methods->open(&gRealModule->common, id, device);
+    const int ret = gRealModule->common.methods->open(&gRealModule->common, id, device);
+    if (ret == 0 && device != nullptr) maybeWrapDevice(id, *device);
+    return ret;
 }
 
 int shimOpenLegacy(const hw_module_t* /* module */, const char* id, uint32_t halVersion,
                    hw_device_t** device) {
-    return gRealModule->open_legacy(&gRealModule->common, id, halVersion, device);
+    const int ret = gRealModule->open_legacy(&gRealModule->common, id, halVersion, device);
+    if (ret == 0 && device != nullptr) maybeWrapDevice(id, *device);
+    return ret;
 }
 
 camera_module_t* loadRealModule(void* handle) {
