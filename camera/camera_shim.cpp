@@ -1,0 +1,294 @@
+/*
+ * SPDX-FileCopyrightText: The LineageOS Project
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/*
+ * camera.venus: camera HAL module wrapper around Xiaomi's camera.xiaomi.so.
+ *
+ * Selected with ro.hardware.camera=venus. It loads the unmodified vendor module
+ * and forwards every camera_module_t callback to it. The only change is in
+ * get_camera_info() for camera 0 (rear main): its static metadata gets the
+ * [30, 60] and [60, 60] AE target FPS ranges and a 1/60 s minimum frame
+ * duration for PRIVATE 1920x1080 and 3840x2160 streams. The sensor runs those
+ * sizes at 60 fps, but the vendor metadata caps them at 30 fps, so Camera2
+ * apps could not record 60 fps video.
+ */
+
+#define LOG_TAG "camera.venus"
+
+#include <dlfcn.h>
+#include <stdint.h>
+#include <string.h>
+
+#include <iterator>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <new>
+
+#include <hardware/camera3.h>
+#include <hardware/camera_common.h>
+#include <hardware/hardware.h>
+#include <log/log.h>
+#include <system/camera_metadata.h>
+#include <system/graphics.h>
+
+extern "C" {
+// Filled in by the constructor below. Until it succeeds, common.id does not
+// match CAMERA_HARDWARE_MODULE_ID, so libhardware rejects this module.
+__attribute__((visibility("default"))) camera_module_t HAL_MODULE_INFO_SYM;
+}
+
+namespace {
+
+constexpr const char* kRealHalPath = "/vendor/lib64/hw/camera.xiaomi.so";
+constexpr const char* kUnavailableId = "camera.venus (vendor HAL not loaded)";
+
+// Camera 0: 60 fps video at these PRIVATE (IMPLEMENTATION_DEFINED) sizes.
+constexpr int kPatchedCameraId = 0;
+constexpr int64_t kMinFrameDuration60Fps = 16666666;  // ns
+constexpr int32_t kAddedFpsRanges[][2] = {{30, 60}, {60, 60}};
+constexpr int64_t k60FpsSizes[][2] = {{1920, 1080}, {3840, 2160}};
+
+camera_module_t* gRealModule = nullptr;  // set once, in the constructor
+hw_module_methods_t gMethods = {};
+
+// Camera 0 static metadata is patched once, on the first get_camera_info(0).
+// camera_info::static_camera_characteristics must stay valid and unchanged for
+// the lifetime of the module, so the patched copy is never modified or freed.
+// The vendor's values may not change either, so the same copy is returned even
+// if the vendor hands out a different buffer later.
+std::mutex gMetadataLock;
+bool gMetadataDone = false;                    // the patch has been attempted
+camera_metadata_t* gMetadataPatched = nullptr;  // null: pass the vendor metadata through
+
+bool hasFpsRange(const int32_t* ranges, size_t count, int32_t min, int32_t max) {
+    for (size_t i = 0; i + 1 < count; i += 2) {
+        if (ranges[i] == min && ranges[i + 1] == max) return true;
+    }
+    return false;
+}
+
+// Index into k60FpsSizes, or -1.
+int find60FpsSize(int64_t width, int64_t height) {
+    for (size_t i = 0; i < std::size(k60FpsSizes); i++) {
+        if (width == k60FpsSizes[i][0] && height == k60FpsSizes[i][1]) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+// Returns a patched copy of `src`, or nullptr if nothing needs to change or
+// patching failed (failures are logged).
+camera_metadata_t* buildPatchedMetadata(const camera_metadata_t* src) {
+    camera_metadata_ro_entry_t fps;
+    if (find_camera_metadata_ro_entry(src, ANDROID_CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES,
+                                      &fps) != 0 ||
+        fps.type != TYPE_INT32 || fps.count == 0 || fps.count % 2 != 0) {
+        ALOGE("camera %d: no valid AE target FPS ranges, not patching", kPatchedCameraId);
+        return nullptr;
+    }
+    camera_metadata_ro_entry_t durations;
+    if (find_camera_metadata_ro_entry(src, ANDROID_SCALER_AVAILABLE_MIN_FRAME_DURATIONS,
+                                      &durations) != 0 ||
+        durations.type != TYPE_INT64 || durations.count == 0 || durations.count % 4 != 0) {
+        ALOGE("camera %d: no valid minimum frame durations, not patching", kPatchedCameraId);
+        return nullptr;
+    }
+
+    constexpr size_t kMaxAddedValues = 2 * std::size(kAddedFpsRanges);
+    if (fps.count > std::numeric_limits<size_t>::max() / sizeof(int32_t) - kMaxAddedValues) {
+        ALOGE("camera %d: AE target FPS range count overflows", kPatchedCameraId);
+        return nullptr;
+    }
+    std::unique_ptr<int32_t[]> ranges(new (std::nothrow) int32_t[fps.count + kMaxAddedValues]);
+    std::unique_ptr<int64_t[]> minDurations(new (std::nothrow) int64_t[durations.count]);
+    if (!ranges || !minDurations) {
+        ALOGE("camera %d: out of memory", kPatchedCameraId);
+        return nullptr;
+    }
+
+    memcpy(ranges.get(), fps.data.i32, fps.count * sizeof(int32_t));
+    size_t rangeCount = fps.count;
+    for (const auto& range : kAddedFpsRanges) {
+        if (!hasFpsRange(ranges.get(), fps.count, range[0], range[1])) {
+            ranges[rangeCount++] = range[0];
+            ranges[rangeCount++] = range[1];
+        }
+    }
+
+    // Entries are (format, width, height, duration) tuples. Every 60 fps size
+    // must be listed for PRIVATE, otherwise the 60 fps ranges would be
+    // advertised without a matching frame duration.
+    memcpy(minDurations.get(), durations.data.i64, durations.count * sizeof(int64_t));
+    bool found[std::size(k60FpsSizes)] = {};
+    size_t lowered = 0;
+    for (size_t i = 0; i < durations.count; i += 4) {
+        if (minDurations[i] != HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED) continue;
+        const int size = find60FpsSize(minDurations[i + 1], minDurations[i + 2]);
+        if (size < 0) continue;
+        found[size] = true;
+        if (minDurations[i + 3] > kMinFrameDuration60Fps) {
+            minDurations[i + 3] = kMinFrameDuration60Fps;
+            lowered++;
+        }
+    }
+    for (size_t i = 0; i < std::size(k60FpsSizes); i++) {
+        if (!found[i]) {
+            ALOGE("camera %d: no PRIVATE %lldx%lld minimum frame duration, not patching",
+                  kPatchedCameraId, static_cast<long long>(k60FpsSizes[i][0]),
+                  static_cast<long long>(k60FpsSizes[i][1]));
+            return nullptr;
+        }
+    }
+
+    if (rangeCount == fps.count && lowered == 0) return nullptr;
+
+    // The FPS range entry grows; its data may move to the end of the buffer.
+    const size_t entryCapacity = get_camera_metadata_entry_count(src);
+    const size_t dataCount = get_camera_metadata_data_count(src);
+    const size_t extraData = calculate_camera_metadata_entry_data_size(TYPE_INT32, rangeCount);
+    if (dataCount > std::numeric_limits<size_t>::max() - extraData) {
+        ALOGE("camera %d: metadata size overflows", kPatchedCameraId);
+        return nullptr;
+    }
+    camera_metadata_t* dst = allocate_camera_metadata(entryCapacity, dataCount + extraData);
+    if (dst == nullptr) {
+        ALOGE("camera %d: cannot allocate metadata", kPatchedCameraId);
+        return nullptr;
+    }
+
+    camera_metadata_entry_t entry;
+    if (append_camera_metadata(dst, src) != 0 ||
+        (rangeCount != fps.count &&
+         (find_camera_metadata_entry(dst, ANDROID_CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES,
+                                     &entry) != 0 ||
+          update_camera_metadata_entry(dst, entry.index, ranges.get(), rangeCount, nullptr) !=
+                  0)) ||
+        (lowered != 0 &&
+         (find_camera_metadata_entry(dst, ANDROID_SCALER_AVAILABLE_MIN_FRAME_DURATIONS,
+                                     &entry) != 0 ||
+          update_camera_metadata_entry(dst, entry.index, minDurations.get(), durations.count,
+                                       nullptr) != 0))) {
+        ALOGE("camera %d: cannot update metadata, not patching", kPatchedCameraId);
+        free_camera_metadata(dst);
+        return nullptr;
+    }
+    return dst;
+}
+
+int shimGetCameraInfo(int cameraId, struct camera_info* info) {
+    const int ret = gRealModule->get_camera_info(cameraId, info);
+    if (ret != 0 || cameraId != kPatchedCameraId || info == nullptr ||
+        info->static_camera_characteristics == nullptr) {
+        return ret;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(gMetadataLock);
+        if (gMetadataDone) {
+            if (gMetadataPatched != nullptr) info->static_camera_characteristics = gMetadataPatched;
+            return ret;
+        }
+    }
+
+    // First call: build the copy outside the lock, then publish it.
+    camera_metadata_t* patched = buildPatchedMetadata(info->static_camera_characteristics);
+
+    std::lock_guard<std::mutex> lock(gMetadataLock);
+    if (!gMetadataDone) {
+        gMetadataDone = true;
+        gMetadataPatched = patched;
+        patched = nullptr;
+    }
+    // Another thread published first; this copy was never handed out.
+    if (patched != nullptr) free_camera_metadata(patched);
+    if (gMetadataPatched != nullptr) info->static_camera_characteristics = gMetadataPatched;
+    return ret;
+}
+
+// The vendor module expects its own hw_module_t, not this wrapper's.
+int shimOpen(const hw_module_t* /* module */, const char* id, hw_device_t** device) {
+    return gRealModule->common.methods->open(&gRealModule->common, id, device);
+}
+
+int shimOpenLegacy(const hw_module_t* /* module */, const char* id, uint32_t halVersion,
+                   hw_device_t** device) {
+    return gRealModule->open_legacy(&gRealModule->common, id, halVersion, device);
+}
+
+camera_module_t* loadRealModule(void* handle) {
+    auto* real = static_cast<camera_module_t*>(dlsym(handle, HAL_MODULE_INFO_SYM_AS_STR));
+    if (real == nullptr) {
+        const char* error = dlerror();
+        ALOGE("%s has no %s: %s", kRealHalPath, HAL_MODULE_INFO_SYM_AS_STR,
+              error != nullptr ? error : "unknown error");
+        return nullptr;
+    }
+    if (real == &HAL_MODULE_INFO_SYM) {
+        ALOGE("%s resolved to this wrapper", kRealHalPath);
+        return nullptr;
+    }
+    const hw_module_t& common = real->common;
+    if (common.tag != HARDWARE_MODULE_TAG || common.id == nullptr ||
+        strcmp(common.id, CAMERA_HARDWARE_MODULE_ID) != 0 ||
+        common.module_api_version < CAMERA_MODULE_API_VERSION_2_4) {
+        ALOGE("%s is not a camera module with API 2.4 or later", kRealHalPath);
+        return nullptr;
+    }
+    if (common.methods == nullptr || common.methods->open == nullptr ||
+        real->get_number_of_cameras == nullptr || real->get_camera_info == nullptr) {
+        ALOGE("%s is missing required callbacks", kRealHalPath);
+        return nullptr;
+    }
+    return real;
+}
+
+__attribute__((constructor)) void initShim() {
+    camera_module_t& hmi = HAL_MODULE_INFO_SYM;
+    hmi.common.tag = HARDWARE_MODULE_TAG;
+    hmi.common.id = kUnavailableId;
+
+    void* handle = dlopen(kRealHalPath, RTLD_NOW | RTLD_LOCAL);
+    if (handle == nullptr) {
+        const char* error = dlerror();
+        ALOGE("cannot load %s: %s", kRealHalPath, error != nullptr ? error : "unknown error");
+        return;
+    }
+    camera_module_t* real = loadRealModule(handle);
+    if (real == nullptr) {
+        dlclose(handle);
+        return;
+    }
+    // libhardware does this for modules it loads itself.
+    if (real->common.dso == nullptr) real->common.dso = handle;
+    gRealModule = real;
+
+    gMethods.open = shimOpen;
+    hmi.common.module_api_version = real->common.module_api_version;
+    hmi.common.hal_api_version = real->common.hal_api_version;
+    hmi.common.name = real->common.name;
+    hmi.common.author = real->common.author;
+    hmi.common.methods = &gMethods;
+
+    // Callbacks without a module argument are forwarded as-is; unset optional
+    // callbacks stay unset.
+    hmi.get_number_of_cameras = real->get_number_of_cameras;
+    hmi.get_camera_info = shimGetCameraInfo;
+    hmi.set_callbacks = real->set_callbacks;
+    hmi.get_vendor_tag_ops = real->get_vendor_tag_ops;
+    hmi.open_legacy = real->open_legacy != nullptr ? shimOpenLegacy : nullptr;
+    hmi.set_torch_mode = real->set_torch_mode;
+    hmi.init = real->init;
+    hmi.get_physical_camera_info = real->get_physical_camera_info;
+    hmi.is_stream_combination_supported = real->is_stream_combination_supported;
+    hmi.notify_device_state_change = real->notify_device_state_change;
+
+    // Publish last: libhardware accepts the module only once the id matches.
+    hmi.common.id = real->common.id;
+    ALOGI("wrapping %s (%s, module API %u.%u)", kRealHalPath,
+          real->common.name != nullptr ? real->common.name : "unnamed",
+          (real->common.module_api_version >> 8) & 0xff, real->common.module_api_version & 0xff);
+}
+
+}  // namespace
