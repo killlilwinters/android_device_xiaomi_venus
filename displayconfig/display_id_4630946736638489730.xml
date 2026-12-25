@@ -37,6 +37,31 @@
             </point>
         </sdrHdrRatioMap>
     </hdrBrightnessConfig>
+    <!--
+         Not used for high brightness mode, which stays disabled. The framework
+         publishes the HDR/SDR ratio (Display.isHdrSdrRatioAvailable()) only if
+         the map is present here, so repeat the one from hdrBrightnessConfig.
+         Requires debug.sf.client_sdr_dimming, otherwise SDR content is not dimmed.
+    -->
+    <highBrightnessMode enabled="false">
+        <transitionPoint>0.999</transitionPoint>
+        <minimumLux>100000</minimumLux>
+        <timing>
+            <timeWindowSecs>1800</timeWindowSecs>
+            <timeMaxSecs>0</timeMaxSecs>
+            <timeMinSecs>0</timeMinSecs>
+        </timing>
+        <sdrHdrRatioMap>
+            <point>
+                <sdrNits>2.0</sdrNits>
+                <hdrRatio>2.25</hdrRatio>
+            </point>
+            <point>
+                <sdrNits>1000.0</sdrNits>
+                <hdrRatio>2.25</hdrRatio>
+            </point>
+        </sdrHdrRatioMap>
+    </highBrightnessMode>
     <autoBrightness enabled="true">
         <brighteningLightDebounceMillis>1000</brighteningLightDebounceMillis>
         <darkeningLightDebounceMillis>2000</darkeningLightDebounceMillis>

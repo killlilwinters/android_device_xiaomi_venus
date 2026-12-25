@@ -10,3 +10,6 @@ persist.vendor.fingerprint.sensor_location=720|2490|132
 
 # USB
 vendor.usb.product_string=Mi 11
+
+# HDR: dim SDR content with the GPU while the panel is boosted, the HIDL composer can't
+debug.sf.client_sdr_dimming=1
