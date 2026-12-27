@@ -1,0 +1,4 @@
+# The vibrator service streams its effects to the AW8697 driver through this file. It opens the
+# file when it starts, which is before the "on boot" actions of vendor scripts run.
+on post-fs-data
+    chown system system /sys/devices/platform/soc/998000.i2c/i2c-0/0-005a/custom_wave

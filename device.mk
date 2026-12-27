@@ -21,6 +21,12 @@ PRODUCT_COPY_FILES += \
 PRODUCT_COPY_FILES += \
     $(LOCAL_PATH)/configs/media/media_profiles_lahaina.xml:$(TARGET_COPY_OUT_ODM)/etc/media_profiles_lahaina.xml
 
+# Haptics
+# The vibrator service may not read the firmware folder, so it gets its own copy of the waveforms.
+PRODUCT_COPY_FILES += \
+    $(LOCAL_PATH)/rootdir/etc/init.venus.haptics.rc:$(TARGET_COPY_OUT_VENDOR)/etc/init/init.venus.haptics.rc \
+    vendor/xiaomi/venus/proprietary/vendor/firmware/aw8697_haptic.bin:$(TARGET_COPY_OUT_VENDOR)/etc/aw8697_haptic.bin
+
 # Overlays
 PRODUCT_PACKAGES += \
     ApertureOverlayVenus

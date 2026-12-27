@@ -1,0 +1,3 @@
+# Vibrator
+genfscon sysfs /devices/platform/soc/998000.i2c/i2c-0/0-005a/custom_wave u:object_r:sysfs_leds:s0
+genfscon sysfs /devices/platform/soc/998000.i2c/i2c-0/0-005a/f0_value    u:object_r:sysfs_leds:s0
