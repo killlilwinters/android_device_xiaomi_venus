@@ -8,7 +8,10 @@ cc_library_shared {
     vendor: true,
     relative_install_path: "hw",
     compile_multilib: "64",
-    srcs: ["camera_shim.cpp"],
+    srcs: [
+        "camera_shim.cpp",
+        "preview_label.cpp",
+    ],
     header_libs: [
         "libhardware_headers",
         "libsystem_headers",

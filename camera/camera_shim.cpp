@@ -8,7 +8,7 @@
  *
  * Selected with ro.hardware.camera=venus. It loads the unmodified vendor module
  * and forwards every camera_module_t callback to it, with two changes for
- * camera 0 (rear main):
+ * camera 0 (rear main) and one for all single-sensor cameras:
  *
  *  - get_camera_info(): the static metadata gets the [30, 60] and [60, 60] AE
  *    target FPS ranges and a 1/60 s minimum frame duration for PRIVATE
@@ -21,6 +21,8 @@
  *    BT.709-tagged 1080p path. The returned dataspace is re-tagged to BT.709
  *    so that the MP4 'colr' box matches the BT.709 colour info that the
  *    encoder writes into the bitstream.
+ *  - Preview buffers get a colour label that matches their pixels, see
+ *    preview_label.h.
  */
 
 #define LOG_TAG "camera.venus"
@@ -35,6 +37,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <utility>
 
 #include <hardware/camera3.h>
 #include <hardware/camera_common.h>
@@ -42,6 +45,8 @@
 #include <log/log.h>
 #include <system/camera_metadata.h>
 #include <system/graphics.h>
+
+#include "preview_label.h"
 
 extern "C" {
 // Filled in by the constructor below. Until it succeeds, common.id does not
@@ -231,20 +236,36 @@ static_assert(static_cast<uint32_t>(HAL_DATASPACE_BT2020_ITU) == 0x10c60000);
 static_assert(static_cast<uint32_t>(HAL_DATASPACE_V0_BT709) == 0x10c10000);
 static_assert(static_cast<uint32_t>(HAL_DATASPACE_BT601_625) == 0x102);
 
-// Open camera devices whose configure_streams() and close() are wrapped.
-// Camera 0 can only be open once at a time, so a few slots are plenty; a
-// device that finds no free slot works unwrapped.
-constexpr size_t kMaxWrappedDevices = 4;
+// Open camera devices whose operations and close() are wrapped. Each camera can
+// only be open once at a time, so a few slots are plenty; a device that finds
+// no free slot works unwrapped.
+constexpr size_t kMaxWrappedDevices = 8;
 
 struct WrappedDevice {
     camera3_device_t* device;  // null: free slot
     camera3_device_ops_t* realOps;
     int (*realClose)(hw_device_t*);
-    camera3_device_ops_t ops;  // *realOps with configure_streams replaced
+    camera3_device_ops_t ops;  // *realOps with the shim's functions in place
+    bool retag;                // the 4K video dataspace fix applies
+    std::unique_ptr<PreviewLabel> label;  // null: preview labels are left alone
 };
 
 std::mutex gDeviceLock;
 WrappedDevice gDevices[kMaxWrappedDevices] = {};
+// The callbacks of closed devices. Kept until as many more devices have been
+// closed, in case the vendor still has a late callback under way.
+std::unique_ptr<PreviewLabel> gClosedLabels[kMaxWrappedDevices];
+size_t gNextClosedLabel = 0;
+
+// Closes and keeps `label`. Call with gDeviceLock held; destroy the returned
+// one, which made room for it, after releasing the lock.
+[[nodiscard]] std::unique_ptr<PreviewLabel> parkLabel(std::unique_ptr<PreviewLabel> label) {
+    if (label == nullptr) return nullptr;
+    label->close();
+    std::swap(gClosedLabels[gNextClosedLabel], label);
+    gNextClosedLabel = (gNextClosedLabel + 1) % kMaxWrappedDevices;
+    return label;
+}
 
 // What the framework requested for one stream, taken before the HAL can
 // change it.
@@ -271,13 +292,36 @@ bool isRetagCandidate(const camera3_stream_t& stream) {
     return false;
 }
 
-int shimConfigureStreams(const camera3_device_t* device, camera3_stream_configuration_t* config) {
+int shimInitialize(const camera3_device_t* device, const camera3_callback_ops_t* callbacks) {
     camera3_device_ops_t* realOps = nullptr;
     {
         std::lock_guard<std::mutex> lock(gDeviceLock);
         for (const WrappedDevice& wrapped : gDevices) {
             if (wrapped.device != nullptr && wrapped.device == device) {
                 realOps = wrapped.realOps;
+                if (wrapped.label) callbacks = wrapped.label->wrap(callbacks);
+                break;
+            }
+        }
+    }
+    if (realOps == nullptr) {
+        ALOGE("initialize: unknown device %p", static_cast<const void*>(device));
+        return -ENODEV;
+    }
+    return realOps->initialize(device, callbacks);
+}
+
+int shimConfigureStreams(const camera3_device_t* device, camera3_stream_configuration_t* config) {
+    camera3_device_ops_t* realOps = nullptr;
+    bool retag = false;
+    bool hasLabel = false;
+    {
+        std::lock_guard<std::mutex> lock(gDeviceLock);
+        for (const WrappedDevice& wrapped : gDevices) {
+            if (wrapped.device != nullptr && wrapped.device == device) {
+                realOps = wrapped.realOps;
+                retag = wrapped.retag;
+                hasLabel = wrapped.label != nullptr;
                 break;
             }
         }
@@ -292,7 +336,7 @@ int shimConfigureStreams(const camera3_device_t* device, camera3_stream_configur
     std::unique_ptr<StreamRequest[]> requests;
     uint32_t numStreams = 0;
     bool anyCandidate = false;
-    if (config != nullptr && config->streams != nullptr && config->num_streams > 0 &&
+    if (retag && config != nullptr && config->streams != nullptr && config->num_streams > 0 &&
         config->operation_mode == CAMERA3_STREAM_CONFIGURATION_NORMAL_MODE) {
         numStreams = config->num_streams;
         // nothrow array new returns nullptr on size overflow as well.
@@ -311,7 +355,19 @@ int shimConfigureStreams(const camera3_device_t* device, camera3_stream_configur
         }
     }
 
+    PreviewLabel::Session session;
+    if (hasLabel) session = PreviewLabel::prepare(config);
+
     const int ret = realOps->configure_streams(device, config);
+    if (ret == 0 && hasLabel) {
+        std::lock_guard<std::mutex> lock(gDeviceLock);
+        for (const WrappedDevice& wrapped : gDevices) {
+            if (wrapped.device != nullptr && wrapped.device == device && wrapped.label) {
+                wrapped.label->start(std::move(session));
+                break;
+            }
+        }
+    }
     if (ret != 0 || !requests || !anyCandidate || config->streams == nullptr) return ret;
 
     const uint32_t count = numStreams < config->num_streams ? numStreams : config->num_streams;
@@ -334,6 +390,8 @@ int shimConfigureStreams(const camera3_device_t* device, camera3_stream_configur
 
 int shimClose(hw_device_t* device) {
     int (*realClose)(hw_device_t*) = nullptr;
+    // The vendor may still use the callbacks in here until its close() returns.
+    std::unique_ptr<PreviewLabel> label;
     {
         std::lock_guard<std::mutex> lock(gDeviceLock);
         for (WrappedDevice& wrapped : gDevices) {
@@ -343,6 +401,7 @@ int shimClose(hw_device_t* device) {
             }
             // Hand the device back to the vendor before it is freed.
             realClose = wrapped.realClose;
+            label = std::move(wrapped.label);
             wrapped.device->ops = wrapped.realOps;
             device->close = wrapped.realClose;
             wrapped = {};
@@ -354,12 +413,17 @@ int shimClose(hw_device_t* device) {
         return -ENODEV;
     }
     // `device` may be freed by this call; it is not touched afterwards.
-    return realClose(device);
+    const int ret = realClose(device);
+    {
+        std::lock_guard<std::mutex> lock(gDeviceLock);
+        label = parkLabel(std::move(label));
+    }
+    return ret;
 }
 
 void maybeWrapDevice(const char* id, hw_device_t* hwDevice) {
-    if (id == nullptr || strcmp(id, kRetagCameraId) != 0 || hwDevice == nullptr) return;
-    // camera3_device_t layout: device API 3.x. The fix is limited to 3.4 and
+    if (id == nullptr || hwDevice == nullptr) return;
+    // camera3_device_t layout: device API 3.x. The fixes are limited to 3.4 and
     // later.
     if (hwDevice->version < CAMERA_DEVICE_API_VERSION_3_4 ||
         hwDevice->version >= HARDWARE_DEVICE_API_VERSION(4, 0)) {
@@ -367,12 +431,16 @@ void maybeWrapDevice(const char* id, hw_device_t* hwDevice) {
     }
     auto* device = reinterpret_cast<camera3_device_t*>(hwDevice);
     if (device->ops == nullptr || device->ops->configure_streams == nullptr ||
-        hwDevice->close == nullptr) {
+        device->ops->initialize == nullptr || hwDevice->close == nullptr ||
+        hwDevice->close == shimClose) {
         return;
     }
+    const bool retag = strcmp(id, kRetagCameraId) == 0;
+    std::unique_ptr<PreviewLabel> label = PreviewLabel::create(id);
+    if (!retag && !label) return;
 
+    std::unique_ptr<PreviewLabel> evicted;
     std::lock_guard<std::mutex> lock(gDeviceLock);
-    if (hwDevice->close == shimClose) return;  // already wrapped
     WrappedDevice* slot = nullptr;
     for (WrappedDevice& wrapped : gDevices) {
         if (wrapped.device == device) {
@@ -384,16 +452,26 @@ void maybeWrapDevice(const char* id, hw_device_t* hwDevice) {
         if (slot == nullptr && wrapped.device == nullptr) slot = &wrapped;
     }
     if (slot == nullptr) {
-        ALOGE("open: no free slot, camera %s dataspace fix disabled for this session", id);
+        ALOGE("open: no free slot, camera %s fixes disabled for this session", id);
         return;
     }
     slot->device = device;
     slot->realOps = device->ops;
     slot->realClose = hwDevice->close;
     slot->ops = *device->ops;
+    slot->ops.initialize = shimInitialize;
     slot->ops.configure_streams = shimConfigureStreams;
+    slot->retag = retag;
+    evicted = parkLabel(std::move(slot->label));
+    slot->label = std::move(label);
     device->ops = &slot->ops;
     hwDevice->close = shimClose;
+}
+
+void shimGetVendorTagOps(vendor_tag_ops_t* ops) {
+    // The vendor keeps this pointer, so it must get the caller's.
+    gRealModule->get_vendor_tag_ops(ops);
+    PreviewLabel::findVendorTag(ops);
 }
 
 // The vendor module expects its own hw_module_t, not this wrapper's.
@@ -469,7 +547,8 @@ __attribute__((constructor)) void initShim() {
     hmi.get_number_of_cameras = real->get_number_of_cameras;
     hmi.get_camera_info = shimGetCameraInfo;
     hmi.set_callbacks = real->set_callbacks;
-    hmi.get_vendor_tag_ops = real->get_vendor_tag_ops;
+    hmi.get_vendor_tag_ops =
+            real->get_vendor_tag_ops != nullptr ? shimGetVendorTagOps : nullptr;
     hmi.open_legacy = real->open_legacy != nullptr ? shimOpenLegacy : nullptr;
     hmi.set_torch_mode = real->set_torch_mode;
     hmi.init = real->init;
