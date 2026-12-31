@@ -20,7 +20,10 @@
 #include <system/camera_metadata.h>
 #include <system/graphics.h>
 
+// From qdMetaData.h
 struct private_handle_t;  // gralloc's buffer handle
+enum DispParamType : unsigned int;
+enum DispFetchParamType : unsigned int;
 
 // A node of the tuning mode tree that has its own colour matrix: the first
 // `depth` values of the mode, and the range its matrix produces.
@@ -49,7 +52,8 @@ std::atomic<uint32_t> gTuningModeTag = 0;
 
 // libqdMetaData. COLOR_METADATA is a ColorMetaData; only its first four fields
 // matter here, the rest (HDR metadata) is written back unchanged.
-constexpr int kColorMetadata = 0x2;
+constexpr auto kSetColorMetadata = static_cast<DispParamType>(0x2);
+constexpr auto kGetColorMetadata = static_cast<DispFetchParamType>(0x2);
 constexpr size_t kColorMetadataSize = 0xaf4;
 struct ColorLabel {
     int32_t primaries, range, transfer, matrix;
@@ -62,10 +66,11 @@ struct ColorLabel {
 constexpr ColorLabel kLabelFull = {5, 1, 6, 5};     // BT.601 625, full range
 constexpr ColorLabel kLabelLimited = {1, 0, 1, 1};  // BT.709, limited range
 
-using MetadataFn = int (*)(private_handle_t*, int, void*);
+using GetMetadataFn = int (*)(private_handle_t*, DispFetchParamType, void*);
+using SetMetadataFn = int (*)(private_handle_t*, DispParamType, void*);
 struct MetadataLib {
-    MetadataFn get = nullptr;
-    MetadataFn set = nullptr;
+    GetMetadataFn get = nullptr;
+    SetMetadataFn set = nullptr;
 };
 
 const MetadataLib& metadataLib() {
@@ -73,8 +78,8 @@ const MetadataLib& metadataLib() {
         MetadataLib l;
         void* handle = dlopen("libqdMetaData.so", RTLD_NOW | RTLD_LOCAL);
         if (handle != nullptr) {
-            l.get = reinterpret_cast<MetadataFn>(dlsym(handle, "getMetaData"));
-            l.set = reinterpret_cast<MetadataFn>(dlsym(handle, "setMetaData"));
+            l.get = reinterpret_cast<GetMetadataFn>(dlsym(handle, "getMetaData"));
+            l.set = reinterpret_cast<SetMetadataFn>(dlsym(handle, "setMetaData"));
         }
         if (l.get == nullptr || l.set == nullptr) {
             ALOGE("preview label: libqdMetaData is not usable");
@@ -291,6 +296,7 @@ void PreviewLabel::fixBuffer(uint32_t frame, const camera3_stream_buffer_t& buff
         return;
     }
     TuningMode mode;
+    PreviewRange range;
     bool overlay = false;
     {
         std::lock_guard<std::mutex> lock(mLock);
@@ -306,7 +312,9 @@ void PreviewLabel::fixBuffer(uint32_t frame, const camera3_stream_buffer_t& buff
             return;
         }
         mode = own->second;
-        // Decided once, by the first frame.
+        range = rangeOf(mode);
+        if (range == PreviewRange::kUnknown) return;
+        // Decided once, by the first frame whose range is known.
         if (!mSessionFixed) {
             mSessionFixed = !mSession.video || keepsOneRange(mode);
             if (!*mSessionFixed) {
@@ -318,19 +326,17 @@ void PreviewLabel::fixBuffer(uint32_t frame, const camera3_stream_buffer_t& buff
         }
         if (!overlay && !*mSessionFixed) return;
     }
-    const PreviewRange range = rangeOf(mode);
-    if (range == PreviewRange::kUnknown) return;
     const ColorLabel want = range == PreviewRange::kFull ? kLabelFull : kLabelLimited;
     const ColorLabel wrong = range == PreviewRange::kFull ? kLabelLimited : kLabelFull;
 
     alignas(8) uint8_t data[kColorMetadataSize];
     auto* handle = reinterpret_cast<private_handle_t*>(const_cast<native_handle_t*>(*buffer.buffer));
-    if (metadataLib().get(handle, kColorMetadata, data) != 0) return;
+    if (metadataLib().get(handle, kGetColorMetadata, data) != 0) return;
     ColorLabel label;
     memcpy(&label, data, sizeof(label));
     if (!(label == wrong)) return;
     memcpy(data, &want, sizeof(want));
-    if (metadataLib().set(handle, kColorMetadata, data) != 0) return;
+    if (metadataLib().set(handle, kSetColorMetadata, data) != 0) return;
 
     std::lock_guard<std::mutex> lock(mLock);
     if (mFixed++ == 0) {
